@@ -1,0 +1,130 @@
+name: Build RikkaHub APK
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Download source package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/source"
+
+          if [ "${{ github.event_name }}" = "release" ]; then
+            gh release download "${{ github.event.release.tag_name }}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --pattern "*.tar.gz" \
+              --dir "$GITHUB_WORKSPACE"
+          else
+            gh release download \
+              --repo "$GITHUB_REPOSITORY" \
+              --pattern "*.tar.gz" \
+              --dir "$GITHUB_WORKSPACE"
+          fi
+
+          ARCHIVE="$(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -name '*.tar.gz' | head -n 1)"
+
+          if [ -z "$ARCHIVE" ]; then
+            echo "没有找到 tar.gz 源码包"
+            exit 1
+          fi
+
+          tar -xzf "$ARCHIVE" -C "$GITHUB_WORKSPACE/source"
+
+          GRADLEW="$(find "$GITHUB_WORKSPACE/source" -type f -name gradlew | head -n 1)"
+
+          if [ -z "$GRADLEW" ]; then
+            echo "源码包中没有找到 gradlew"
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$GRADLEW")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android components
+        shell: bash
+        run: |
+          set -e
+          yes | sdkmanager --licenses >/dev/null || true
+
+          if sdkmanager --list | grep -q "platforms;android-37.0"; then
+            PLATFORM="platforms;android-37.0"
+          else
+            PLATFORM="platforms;android-37"
+          fi
+
+          sdkmanager \
+            "platform-tools" \
+            "$PLATFORM" \
+            "build-tools;36.0.0" \
+            "build-tools;36.1.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"
+
+          echo "sdk.dir=$ANDROID_HOME" > "$PROJECT_DIR/local.properties"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install web dependencies
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR/web-ui"
+          pnpm install --frozen-lockfile
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Collect APK files
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/apks"
+
+          find "$PROJECT_DIR/app/build/outputs/apk/debug" \
+            -type f -name "*.apk" \
+            -exec cp {} "$GITHUB_WORKSPACE/apks/" \;
+
+          ls -lh "$GITHUB_WORKSPACE/apks"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: RikkaHub-Root-debug-apks
+          path: apks/*.apk
+          if-no-files-found: error
+          retention-days: 7
